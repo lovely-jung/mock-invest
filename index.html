@@ -373,7 +373,7 @@ function pub(){
     pubBusy=true;
     const r=M.r;
     try{ await SB.from('mock_players').upsert({room:ROOM, pid:PID, name:String(S.name).slice(0,12),
-      data:{v:M.v, r, pre:S.pre[r]||{}, cum:S.cum[r]||{}, tr:S.tr[r]||0}, updated_at:new Date().toISOString()}); }catch(e){}
+      data:{v:M.v, r, pre:S.pre[r]||{}, cum:S.cum[r]||{}, tr:S.tr[r]||0, hold:S.hold, cash:Math.round(S.cash)}, updated_at:new Date().toISOString()}); }catch(e){}
     pubBusy=false; if(pubAgain){ pubAgain=false; pub(); }
   }, 600);
 }
@@ -400,12 +400,49 @@ function preTotals(){
     IDS.forEach(id=>{ const n=Math.max(-100,Math.min(100,+pre[id]||0)); if(n>0) t[id][0]+=n; else t[id][1]-=n; }); });
   return t;
 }
+// 수익 순위: 학생이 올린 보유 주식·현금으로 지금 가격 기준 자산을 계산
+function ranking(){
+  if(!M) return [];
+  const pr = (M.ph==='closed'||M.ph==='final') ? (M.cl[M.r+1]||M.px) : M.px;
+  return stuPeers().filter(p=>p.data.hold && isFinite(+p.data.cash)).map(p=>{
+    const hold=p.data.hold, v=(+p.data.cash)+IDS.reduce((s,id)=>s+(+hold[id]||0)*pr[id],0);
+    return {p:String(p.pid).slice(0,8), n:String(p.name||'').slice(0,12), v:Math.round(v)};
+  }).sort((a,b)=>b.v-a.v).slice(0,60);
+}
+const rateOf = v => (v-START_CASH)/START_CASH*100;
+function rankRows(list, max, me){
+  if(!list || !list.length) return '<p class="muted" style="margin:0">아직 순위가 없어요. 학생이 주식을 사고팔면 나타나요.</p>';
+  let place=0, prev=null;
+  return `<table><tr><th>순위</th><th>이름</th><th>자산</th><th>수익률</th></tr>${list.slice(0,max).map((x,i)=>{ if(x.v!==prev){ place=i+1; prev=x.v; } const r=rateOf(x.v);
+    return `<tr${me&&x.p===me?' style="background:#FFF8E6;font-weight:900"':''}><td>${place<=3?['🥇','🥈','🥉'][place-1]:place+'위'}</td><td>${esc(x.n)}</td><td>${won(x.v)}</td><td class="${r>0?'up':r<0?'down':''}">${r>=0?'+':''}${r.toFixed(1)}%</td></tr>`; }).join('')}</table>`;
+}
+function myRank(){
+  const list=(M&&M.rk)||[], me=String(PID).slice(0,8), i=list.findIndex(x=>x.p===me);
+  if(i<0) return null;
+  let place=i+1; while(place>1 && list[place-2].v===list[i].v) place--;
+  return {place, total:list.length};
+}
+function rankCard(max){ return `<div id="stu-rank" data-max="${max}">${rankInner(max)}</div>`; }
+function rankInner(max){
+  const mr=myRank();
+  return `<div class="card"><b>🏆 우리 반 수익 순위</b>${mr?` <span class="pill" style="margin-left:6px">나는 ${mr.place}위 / ${mr.total}명</span>`:''}
+    <div style="margin-top:8px">${rankRows(M.rk, max, String(PID).slice(0,8))}</div>
+    <p class="muted" style="margin:8px 0 0;font-size:13px">💡 수익률에는 운도 크게 작용해요. 순위보다 내가 <b>왜</b> 그렇게 판단했는지가 더 중요해요.</p></div>`;
+}
+let lastRk='';
+function refreshRank(pushIfChanged){
+  if(ROLE!=='teacher' || !M || M.host!==TAB) return;
+  M.rk=ranking();
+  const k=JSON.stringify(M.rk);
+  if(pushIfChanged && k!==lastRk){ lastRk=k; push(); }
+  else lastRk=k;
+}
 async function pollPlayers(){
   if(ROLE!=='teacher' || !SB || !TEACH) return;
   try{
     const since=new Date(Date.now()-3*3600*1000).toISOString();
     const {data,error}=await SB.from('mock_players').select('pid,name,data,updated_at').eq('room',TEACH.code).gt('updated_at',since).limit(200);
-    if(!error && data){ PLAYERS=data; updateTeacherLive(); }
+    if(!error && data){ PLAYERS=data; if(M && M.ph!=='open') refreshRank(true); updateTeacherLive(); }
   }catch(e){}
 }
 
@@ -423,7 +460,7 @@ async function push(){
   writing=false;
   if(dirty){ dirty=false; push(); }
 }
-function act(fn){ if(!M) M=freshMarket(); M.host=TAB; fn(M); if(ROLE==='solo') syncStudent(); push(); render(true); }
+function act(fn){ if(!M) M=freshMarket(); M.host=TAB; fn(M); if(ROLE==='solo') syncStudent(); refreshRank(false); push(); render(true); }
 
 // ---------- 학생: 방 상태 받기 ----------
 let channel=null;
@@ -473,7 +510,7 @@ setInterval(()=>{
   loopN++;
   if(ROLE==='teacher' && loopN%2===0) pollPlayers();
   if(!M || M.ph!=='open') return;
-  if(ROLE==='teacher' && M.host===TAB && loopN%2===0){ step(M, collectNet()); push(); render(); }
+  if(ROLE==='teacher' && M.host===TAB && loopN%2===0){ step(M, collectNet()); refreshRank(false); push(); render(); }
   else if(ROLE==='solo'){
     const before=M.t; step(M, SOLO_NET); SOLO_NET=mapC(()=>0);
     const BL=(BREAKING[M.r]||[]).length, at=f=>before<Math.round(M.T*f) && M.t>=Math.round(M.T*f) && M.ph==='open';
@@ -535,6 +572,7 @@ function updateBoard(){
     const il=document.getElementById('ix-l'); il.setAttribute('d', s.map((v,i)=>`${i?'L':'M'}${x(i).toFixed(1)},${y(v).toFixed(1)}`).join(' ')); il.setAttribute('stroke',col);
     const ib=document.getElementById('ix-b'); const by=y(base).toFixed(1); ib.setAttribute('y1',by); ib.setAttribute('y2',by); }
   const mpd=document.getElementById('mpd'); if(mpd) mpd.textContent=won(S.paid||0);
+  const sr=document.getElementById('stu-rank'); if(sr) sr.innerHTML=rankInner(+sr.dataset.max||5);
   const ck=document.getElementById('clock'); if(ck) ck.textContent=clockOf(M);
   const pg=document.getElementById('prog'); if(pg) pg.style.width=(M.ph==='open'?M.t/M.T*100:M.ph==='pre'||M.ph==='lobby'?0:100)+'%';
   const lv=document.getElementById('live'); if(lv){ lv.className='live'+(M.ph==='open'?' on':''); lv.lastChild.textContent=M.ph==='open'?'장 진행 중':M.ph==='pre'?'장 시작 전 (장전)':M.ph==='lobby'?'대기 중':'장 마감'; }
@@ -709,6 +747,7 @@ function resultView(){
     ${start!=null?`<p class="${vA>start?'up':vA<start?'down':''}" style="margin:0">오늘 ${vA>start?'▲ '+won(vA-start)+' 늘었어요':vA<start?'▼ '+won(start-vA)+' 줄었어요':'변화 없어요'}</p>`:''}
     <p style="margin-top:8px">🎯 예측 성공 <b>${hits} / 4</b> · ⚡ 장중 거래 <b>${tr}번</b> · 🧾 세금·수수료 <b>${won(S.pr[r]||0)}</b></p>
   </div>
+  ${ROLE!=='solo'?rankCard(5):''}
   <div class="card">${COS.map(c=>{ const x=a[c.id], y=b[c.id], dd=dir(x,y), pr=S.pred[r+'-'+c.id], p=pct(x,y);
     const [bv,sv]=M.vol[c.id]||[0,0], bp=bv+sv?Math.round(bv/(bv+sv)*100):50;
     const brk=(M.news||[]).filter(n=>(n.id===c.id||n.id==='all') && n.k!=='pre');
@@ -742,6 +781,7 @@ function finalView(){
   return `<div class="hero"><div class="muted" style="font-weight:700">${esc(S.name)}의 투자 리포트</div>
     <div class="big" style="color:#fff">${won(v)}</div>
     <p style="margin:0">처음 100만 원보다 <b>${ch>=0?'+':'－'}${won(Math.abs(ch))} (${ch>=0?'+':''}${rate.toFixed(1)}%)</b></p></div>
+  ${ROLE!=='solo'?rankCard(10):''}
   <div class="card"><b>내 자산 변화</b>
     <svg viewBox="0 0 ${W} ${H}" class="spark" style="margin-top:6px" aria-label="라운드별 자산 그래프">
       <line x1="20" x2="${W-20}" y1="${Y(START_CASH)}" y2="${Y(START_CASH)}" stroke="#E8D9CA" stroke-dasharray="4 4"/>
@@ -787,6 +827,7 @@ function teacherView(){
     <div>
       ${tv && M && M.ph!=='lobby' ? `<div class="ctl"><div class="muted" style="font-weight:700">수업 코드 <b style="color:var(--brown-d);font-size:20px">${esc(TEACH?TEACH.code:'')}</b></div></div>` : joinBox()}
       ${tv?'':`<div class="ctl"><div class="phase">${names.map((n,i)=>`<span class="${i===idx?'on':''}">${n}</span>`).join('')}</div><div id="ctlmain">${ctlMain()}</div></div>`}
+      <div class="ctl"><h3>🏆 수익 순위 ${tv?'':'<span class="muted" style="font-weight:500;font-size:12px">(실시간)</span>'}</h3><div id="rankbox"></div></div>
       <div class="ctl"><h3>📰 뉴스 ${tv?'':'(강사에게만 호재·악재 표시)'}</h3><ul class="feed" id="feed"></ul></div>
       ${tv?'':`
       <div class="ctl"><h3>⚡ 속보 내보내기</h3><div class="brkl" id="brkl"></div>
@@ -821,7 +862,10 @@ function ctlMain(){
   return `<p style="margin-top:0">학생 화면에 최종 리포트가 떠 있어요. 수익이 아니라 <b>어떻게 판단했는지</b>를 이야기해 보세요.</p>`;
 }
 function updateTeacherLive(){
-  if(ROLE!=='teacher' || VIEW!=='ctl' || !M) return;
+  if(ROLE!=='teacher' || !M) return;
+  const rb=document.getElementById('rankbox');
+  if(rb) rb.innerHTML=rankRows(M.host===TAB?ranking():(M.rk||[]), VIEW==='tv'?10:60);
+  if(VIEW!=='ctl') return;
   const bl=document.getElementById('brkl');
   if(bl) bl.innerHTML=(BREAKING[M.r]||[]).map((b,i)=>`<button data-a="brk" data-i="${i}" ${M.fired.includes(i)||M.ph!=='open'?'disabled':''}><span class="tag ${b.tone>0?'g':'b'}">${b.tone>0?'호재':'악재'}</span>${ICO(b.id)} ${esc(b.txt)}</button>`).join('')+(M.ph!=='open'?'<p class="muted" style="font-size:13px;margin:4px 0 0">장이 열리면 누를 수 있어요.</p>':'');
   const rp=document.getElementById('rump');
@@ -830,7 +874,7 @@ function updateTeacherLive(){
   if(bp) bp.innerHTML=COS.map(c=>`<div class="bigrow"><span>${c.ico} ${c.name}</span><button class="bb" data-a="big" data-id="${c.id}" data-s="1" ${M.ph!=='open'?'disabled':''}>대량 매수</button><button class="bs" data-a="big" data-id="${c.id}" data-s="-1" ${M.ph!=='open'?'disabled':''}>대량 매도</button></div>`).join('');
   const sp=stuPeers();
   const cls=document.getElementById('cls');
-  if(cls) cls.innerHTML=`<p class="muted" style="margin:0 0 6px">${sp.length}명 접속 · 순위는 보여 주지 않아요</p><div class="stu">${sp.map(p=>`<span>${esc(p.name||'이름 없음')}${M.ph==='open'?` · ${+p.data.tr||0}번`:''}</span>`).join('')||'<span class="muted">아직 없어요</span>'}</div>`;
+  if(cls) cls.innerHTML=`<p class="muted" style="margin:0 0 6px">${sp.length}명 접속</p><div class="stu">${sp.map(p=>`<span>${esc(p.name||'이름 없음')}${M.ph==='open'?` · ${+p.data.tr||0}번`:''}</span>`).join('')||'<span class="muted">아직 없어요</span>'}</div>`;
   const pt=document.getElementById('pret');
   if(pt){ const t=preTotals(); pt.innerHTML=`<table><tr><th>회사</th><th>장전 사자</th><th>장전 팔자</th></tr>${COS.map(c=>`<tr><td>${c.ico} ${c.name}</td><td class="up">${t[c.id][0]}주</td><td class="down">${t[c.id][1]}주</td></tr>`).join('')}</table>`; }
 }
